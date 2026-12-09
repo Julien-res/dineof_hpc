@@ -1,15 +1,11 @@
 # -*- coding: utf-8 -*-
 """Numerical core of the Data Interpolating Empirical Orthogonal Functions method.
 
-The module operates on NumPy arrays and deliberately contains no file-format
-logic. Missing values must be represented by ``NaN`` on input. The main public
-entry point is :func:`dineof`; the other public helper computes the analytical
-optimal-interpolation error associated with the retained EOF modes.
-
-The implementation combines iterative DINEOF reconstruction with spatial
-cross-validation, optional temporal diffusion, chunked updates, and several
-eigensolver strategies. Array conventions are ``(space, time)`` internally and
-``(time, y, x)`` for gridded input.
+NumPy-only core, without file-format logic. Missing values are ``NaN`` on input.
+Main entry point: :func:`dineof`. Arrays are ``(space, time)`` internally and
+``(time, y, x)`` for gridded input. Features: cross-validation on withheld points,
+optional temporal diffusion, chunked updates, several eigensolvers and the
+analytical OI error of the retained EOF modes.
 
 Mathematical & Methodological References:
     - Beckers, J. M., & Rixen, M. (2003). EOF calculations and data filling from
@@ -99,7 +95,6 @@ def _diff_implicit_1d_python(
     if N < 2 or alpha <= 0.0 or numit <= 0:
         return B.copy()
 
-    # Time step increments between successive observations
     dx = np.diff(x).astype(np.float32)
     dx = np.maximum(dx, 1e-7)
 
@@ -114,17 +109,14 @@ def _diff_implicit_1d_python(
     b = np.ones(N, dtype=np.float32)
     c = np.zeros(N, dtype=np.float32)
 
-    # Left boundary node i = 0 (zero-flux)
     c[0] = -alpha / (dx[0] * dxe[0])
     b[0] = 1.0 - c[0]
 
-    # Interior nodes 1 <= i <= N - 2
     for i in range(1, N - 1):
         a[i] = -alpha / (dx[i - 1] * dxe[i])
         c[i] = -alpha / (dx[i] * dxe[i])
         b[i] = 1.0 - a[i] - c[i]
 
-    # Right boundary node i = N - 1 (zero-flux)
     a[-1] = -alpha / (dx[-1] * dxe[-1])
     b[-1] = 1.0 - a[-1]
 
@@ -133,7 +125,6 @@ def _diff_implicit_1d_python(
     dp = np.empty(N, dtype=np.float32)
 
     for _ in range(numit):
-        # Forward elimination sweep
         cp[0] = c[0] / b[0]
         dp[0] = res[0] / b[0]
         for i in range(1, N):
@@ -141,7 +132,6 @@ def _diff_implicit_1d_python(
             cp[i] = c[i] / denom
             dp[i] = (res[i] - a[i] * dp[i - 1]) / denom
 
-        # Backward substitution sweep
         res[-1] = dp[-1]
         for i in range(N - 2, -1, -1):
             res[i] = dp[i] - cp[i] * res[i + 1]
@@ -305,7 +295,6 @@ def _randomized_eigh(
     rng = np.random.default_rng(seed)
     Omega = rng.standard_normal((N, l), dtype=np.float32)
 
-    # Subspace sampling with power iterations
     Y = B @ Omega
     for _ in range(n_iter):
         Q, _ = np.linalg.qr(Y, mode='reduced')
@@ -313,11 +302,9 @@ def _randomized_eigh(
 
     Q, _ = np.linalg.qr(Y, mode='reduced')
 
-    # Projection into reduced subspace (dimension l x l)
     B_small = Q.T @ (B @ Q)
     eigenvalues_small, V_small = eigh(B_small)
 
-    # Sort descending eigenvalues and eigenvectors
     idx = np.argsort(eigenvalues_small)[::-1][:nev]
     eigenvalues = eigenvalues_small[idx]
     eigenvectors = Q @ V_small[:, idx]
@@ -378,8 +365,8 @@ def _ssvd_spectral(
         ``sqrt(lambda_filtered / v'Bv)`` (``B`` unfiltered): the factor by which the reference
         DINEOF scales each mode, because its singular value is ``sqrt(lambda_filtered)``. It is set
         to 1 when ``alpha == 0``.
-    solver : str, default='dense'
-        Eigensolver algorithm:
+    solver : str, default='auto'
+        Eigensolver algorithm (any value other than the two below runs 'dense'):
         - 'dense' : LAPACK syevr with subset_by_index (exact MRRR solver).
         - 'lanczos' : ARPACK restarted Lanczos with warm-start (eigsh).
         - 'randomized' : Randomized SVD on covariance (Halko, Martinsson & Tropp, 2011).
@@ -475,7 +462,6 @@ def _estimate_nev(
 
     k_search = min(max_nev + 5, N - 1)
 
-    # Replace cloud gaps (NaN) with 0.0 for initial covariance estimation
     Xa_clean = np.nan_to_num(Xa, nan=0.0, copy=True)
     B0 = _parallel_AtA(Xa_clean, subsample_ratio=subsample_ratio, subsample_min=subsample_min, seed=seed)
 
@@ -486,7 +472,6 @@ def _estimate_nev(
     if total_var <= 1e-12:
         return min(min_nev, N - 1)
 
-    # Spectral extraction without check_finite blocking
     w_all = eigh(
         B0,
         subset_by_index=[N - k_search, N - 1],
@@ -495,7 +480,6 @@ def _estimate_nev(
     )
     w = np.flip(np.maximum(w_all, 0.0))
 
-    # Cumulative variance ratio
     cum_var = np.cumsum(w) / total_var
     idx_target = np.where(cum_var >= target_var)[0]
     k_target = int(idx_target[0] + 1) if len(idx_target) > 0 else k_search
@@ -522,7 +506,6 @@ def _jit_reconstruct_and_update(
     nev = b_proj.shape[1]
     diff_sq = 0.0
 
-    # Distribute rows across all allocated CPU threads
     for i in prange(M_c):
         for t in range(N_c):
             if mask[i, t]:
@@ -642,10 +625,8 @@ def _parallel_update_orchestrator(
         cur_size = chunk.shape[0]
         b_proj = buf_proj[:cur_size, :nev]
 
-        # 1. Multi-threaded BLAS Level-3 projection (very small: cur_size x nev)
         np.matmul(chunk, v_active, out=b_proj)
 
-        # 2. Multi-threaded JIT in-place update over missing coordinates only
         diff_sq_total += _jit_reconstruct_and_update(chunk, b_proj, v_active_T, m)
 
     return diff_sq_total
@@ -702,7 +683,6 @@ def compute_dineof_oi_error_step(
     inv_lambda = 1.0 / np.maximum(lambda_k, 1e-12)
     inv_sigma2 = 1.0 / max(sigma_o ** 2, 1e-12)
 
-    # Prior background covariance diagonal: B_diag = sum(lambda_k * U_k^2)
     if b_diag is None:
         b_diag = np.sum((U_k * lambda_k) * U_k, axis=1)
     valid_b = b_diag > 1e-9
@@ -713,7 +693,6 @@ def compute_dineof_oi_error_step(
         rel_err = np.ones(M, dtype=np.float32)
         return err_var, rel_err
 
-    # Solve the reduced dual system in k x k subspace
     U_obs = U_k[obs_mask_t, :]
     G = U_obs.T @ U_obs
     A = np.diag(inv_lambda) + inv_sigma2 * G
@@ -744,12 +723,19 @@ def select_cv_points(
     mask_2d: NDArray[np.bool_] | None = None,
     seed: int | None = None,
     n_sets: int = 3,
+    cloud_masks: bool = False,
+    n_clean: int | None = None,
 ) -> list[tuple[NDArray[np.intp], NDArray[np.intp]]]:
-    """Draw isolated observed points (pixel, date) to withhold for cross-validation.
+    """Draw observed points (pixel, date) to withhold for cross-validation.
 
-    The points are drawn uniformly over the observed pixels and dates, without
-    replacement, as in DINEOF GHER. They are returned in ``n_sets`` disjoint
-    groups (the groups only fix the random stream; scoring pools all points).
+    By default the points are isolated and drawn uniformly over the observed
+    pixels and dates, without replacement, as in DINEOF GHER. They are returned
+    in ``n_sets`` disjoint groups (the groups only fix the random stream;
+    scoring pools all points).
+
+    With ``cloud_masks=True``, as ``dineof_cvp.m`` of DINEOF (Alvera-Azcarate
+    et al., 2005): the ``n_clean`` cleanest dates each get the cloud of a random
+    other date, and the observed pixels thus masked are withheld (one group).
 
     Parameters
     ----------
@@ -763,6 +749,10 @@ def select_cv_points(
         Random seed.
     n_sets : int
         Number of disjoint groups the points are split into.
+    cloud_masks : bool
+        Take the points in real cloud masks (``dineof_cvp.m``) instead of isolated points.
+    n_clean : int or None
+        Number of cleanest dates covered with a cloud (``nbclean``); ``None``: derived from ``n_cv_total``.
 
     Returns
     -------
@@ -777,6 +767,65 @@ def select_cv_points(
 
     taken_mask = np.zeros((M, N), dtype=bool)
     groups = []
+
+    if cloud_masks:
+        observed = ~np.isnan(X)
+        n_obs = observed.sum(axis=0)
+        order = np.argsort(M - n_obs, kind='stable')           # cleanest dates first
+        if n_clean is None:
+            f_miss = float(np.mean(1.0 - n_obs[order[N // 2:]] / M)) if N > 1 else 0.0
+            expected = np.cumsum(n_obs[order[: max(N // 2, 1)]]) * f_miss
+            k = int(np.searchsorted(expected, n_cv_total)) + 1
+            n_clean = min(k, max(N // 2, 1))
+        n_clean = int(n_clean)
+        if not 1 <= n_clean < N:
+            raise ValueError(f"cv_cloud_nclean ({n_clean}) must be between 1 and N-1 ({N - 1}).")
+        clean = order[:n_clean]
+        donors_pool = order[n_clean:]
+        donors = rng.choice(donors_pool, size=n_clean, replace=True)
+        rows_list, cols_list = [], []
+        for c, d in zip(clean, donors):
+            cand = np.flatnonzero(observed[:, c] & ~observed[:, d])
+            rows_list.append(cand.astype(np.intp))
+            cols_list.append(np.full(cand.size, c, dtype=np.intp))
+        rows, cols = np.concatenate(rows_list), np.concatenate(cols_list)
+        if rows.size == 0:
+            raise ValueError("cloud-mask cross-validation withheld no point: the donor clouds do not overlap the clean dates.")
+        return [(rows, cols)]
+        for _ in range(n_sets):
+            rows_list, cols_list = [], []
+            count = 0
+            for _attempt in range(max(200, 20 * N)):
+                if count >= n_per_set:
+                    break
+                t = int(rng.choice(N, p=p_target))
+                w = n_miss.copy()
+                w[t] = 0.0
+                if w.sum() <= 0:
+                    continue
+                d = int(rng.choice(N, p=w / w.sum()))
+                cand = np.flatnonzero(observed[:, t] & ~observed[:, d] & ~taken_mask[:, t])
+                if cand.size == 0:
+                    continue
+                if cand.size > n_per_set - count or cand.size + taken_mask[:, t].sum() > 0.5 * n_obs[t]:
+                    continue                                 # keep the cloud intact: skip it
+                taken_mask[cand, t] = True
+                rows_list.append(cand.astype(np.intp))
+                cols_list.append(np.full(cand.size, t, dtype=np.intp))
+                count += cand.size
+            if not rows_list:                                # nothing fits (tiny problem): thin one cloud
+                for _attempt in range(max(200, 20 * N)):
+                    t = int(rng.choice(N, p=p_target))
+                    d = int(rng.integers(0, N - 1)); d += d >= t
+                    cand = np.flatnonzero(observed[:, t] & ~observed[:, d] & ~taken_mask[:, t])
+                    if cand.size:
+                        cand = np.sort(rng.choice(cand, size=min(cand.size, n_per_set), replace=False))
+                        taken_mask[cand, t] = True
+                        rows_list.append(cand.astype(np.intp)); cols_list.append(np.full(cand.size, t, dtype=np.intp))
+                        break
+            if rows_list:
+                groups.append((np.concatenate(rows_list), np.concatenate(cols_list)))
+        return groups
 
     for _ in range(n_sets):
         rows_list, cols_list = [], []
@@ -898,6 +947,8 @@ def dineof(
     cv_max_points: int | None = 500_000,
     cv_patience: int = 3,
     n_cv_runs: int | None = None,
+    cv_cloud_masks: bool = False,
+    cv_cloud_nclean: int | None = None,
     min_improvement: float = 0.0,
     subsample_ratio: float = 1.0,
     subsample_min: int = 5_000_000,
@@ -944,7 +995,8 @@ def dineof(
         Physical lower bound. Values less than or equal to it are treated as
         missing before the optional logarithmic transform.
     nev : int or None
-        Maximum number of EOF modes to explore (must satisfy nev < N). If None, estimated automatically.
+        Maximum number of EOF modes to explore (must satisfy nev < N). If None, estimated automatically
+        from the thresholded, transformed and centred matrix.
     toliter : float
         Relative convergence tolerance, measured as ``RMS(delta) / stdvini``.
     nitemax : int
@@ -963,6 +1015,11 @@ def dineof(
         Number of consecutive modes with no new CV minimum before stopping.
     n_cv_runs : int or None
         Deprecated and ignored (the withheld points are pooled).
+    cv_cloud_masks : bool
+        If True, CV points are observed pixels masked by the real cloud of another date on the cleanest dates, as
+        ``dineof_cvp.m`` of DINEOF (Alvera-Azcarate et al., 2005). Default False: isolated points.
+    cv_cloud_nclean : int or None
+        Number of cleanest dates covered (``nbclean``); None: derived from ``cv_ratio`` and ``cv_max_points``.
     min_improvement : float
         Minimum relative CV improvement required to test another mode. ``0``
         disables this plateau criterion.
@@ -1045,7 +1102,6 @@ def dineof(
     else:
         X_work = data.copy()
 
-    # Remove rows that cannot contribute to the covariance or reconstruction.
     if verbose:
         print("   [1/5] Ingesting domain data and filtering inactive spatial points...")
     nan_rows = np.isnan(X_work).all(axis=1)
@@ -1064,9 +1120,49 @@ def dineof(
         idx_sub_global = None
         subsample_scale = 1.0
 
+    if threshold is not None:
+        X_active[X_active <= threshold] = np.nan
+
+    obs_mask_original = (~np.isnan(X_active)).copy()
+    n_miss = int(np.isnan(X_active).sum())
+    n_valid = M * N - n_miss
+
+    if n_valid < 100:
+        raise ValueError("Insufficient valid observations to compute DINEOF.")
+
+    if verbose:
+        print("   [2/5] Applying data transformations and spatial climatology centering...")
+    if apply_log:
+        X_active[X_active <= 0.0] = np.nan
+        np.log(X_active, out=X_active)
+
+    if use_climatology:
+        clim = np.nanmean(X_active, axis=1, keepdims=True)
+        global_mean = float(np.nanmean(X_active))
+        clim = np.where(np.isnan(clim), global_mean, clim)
+        X_active -= clim
+    else:
+        global_mean = float(np.nanmean(X_active))
+        X_active -= global_mean
+        clim = global_mean
+
+    if time_coords is None:
+        arr_time = np.arange(N, dtype=np.float32)
+    else:
+        if isinstance(time_coords, list):
+            time_coords = np.array(time_coords)
+        if np.issubdtype(time_coords.dtype, np.integer) or np.issubdtype(time_coords.dtype, np.floating):
+            ts = (time_coords - time_coords[0]).astype(np.float32)
+        else:
+            ts = (pd.to_datetime(time_coords).values.astype('datetime64[ns]') - np.datetime64('1970-01-01')) / np.timedelta64(1, 's')
+            ts = ((ts - ts[0]) / 86400.0).astype(np.float32)
+        arr_time = ts
+
+    # The rank ceiling is estimated on the matrix DINEOF decomposes (thresholded,
+    # transformed and centred), not on the raw input.
     if nev is None:
         if verbose:
-            print("   [2/5] Estimating optimal rank ceiling from initial covariance spectrum...")
+            print("   [3/5] Estimating optimal rank ceiling from initial covariance spectrum...")
         nev = _estimate_nev(
             Xa=X_active,
             N=N,
@@ -1087,49 +1183,8 @@ def dineof(
     if verbose:
         print(f"Spectral solver selected: {active_solver} (configured: {solver})")
 
-    if threshold is not None:
-        X_active[X_active <= threshold] = np.nan
-
-    obs_mask_original = (~np.isnan(X_active)).copy()
-    n_miss = int(np.isnan(X_active).sum())
-    n_valid = M * N - n_miss
-
-    if n_valid < 100:
-        raise ValueError("Insufficient valid observations to compute DINEOF.")
-
-    # Transform to the numerical working space, then center the field.
-    if verbose:
-        print("   [3/5] Applying data transformations and spatial climatology centering...")
-    if apply_log:
-        X_active[X_active <= 0.0] = np.nan
-        np.log(X_active, out=X_active)
-
-    if use_climatology:
-        clim = np.nanmean(X_active, axis=1, keepdims=True)
-        global_mean = float(np.nanmean(X_active))
-        clim = np.where(np.isnan(clim), global_mean, clim)
-        X_active -= clim
-    else:
-        global_mean = float(np.nanmean(X_active))
-        X_active -= global_mean
-        clim = global_mean
-
-    # Normalize all supported time representations to decimal days from t0.
-    if time_coords is None:
-        arr_time = np.arange(N, dtype=np.float32)
-    else:
-        if isinstance(time_coords, list):
-            time_coords = np.array(time_coords)
-        if np.issubdtype(time_coords.dtype, np.integer) or np.issubdtype(time_coords.dtype, np.floating):
-            ts = (time_coords - time_coords[0]).astype(np.float32)
-        else:
-            ts = (pd.to_datetime(time_coords).values.astype('datetime64[ns]') - np.datetime64('1970-01-01')) / np.timedelta64(1, 's')
-            ts = ((ts - ts[0]) / 86400.0).astype(np.float32)
-        arr_time = ts
-
     t_profiling['prep'] = time.perf_counter() - t0_step
 
-    # Hide a reproducible subset of observed pixels for out-of-sample scoring.
     t0_step = time.perf_counter()
     n_cv = int(cv_ratio * n_valid)
     if cv_max_points is not None:
@@ -1146,7 +1201,8 @@ def dineof(
     if cv_patch_size is not None or n_cv_runs is not None:
         warnings.warn("cv_patch_size and n_cv_runs are deprecated and ignored: cross-validation uses isolated points.",
                       DeprecationWarning, stacklevel=3)
-    patches = select_cv_points(X_active, n_cv, mask_2d=active_mask_2d, seed=seed)
+    patches = select_cv_points(X_active, n_cv, mask_2d=active_mask_2d, seed=seed, cloud_masks=cv_cloud_masks,
+                               n_clean=cv_cloud_nclean)
 
     mask_miss = np.isnan(X_active)
     Xo_cv_list = []
@@ -1203,7 +1259,6 @@ def dineof(
         print(f"DINEOF initialized: {M} spatial points x {N} dates.")
         print(f"Cross-validation: {len(patches)} point groups ({total_cv_points} masked evaluation points).")
 
-    # Start with one mode so later rank increments have a stable initialization.
     if verbose:
         print("   [5/5] Performing progressive initialization (Mode 1 warm-up pass)...")
     t0_step = time.perf_counter()
@@ -1304,7 +1359,6 @@ def dineof(
 
     t_profiling['search_total'] = time.perf_counter() - t0_search
 
-    # Restore validation observations, then converge once at the selected rank.
     t0_step = time.perf_counter()
     n_opt = popt + 1
     Xa[mask_miss] = Xmiss_best
@@ -1328,7 +1382,6 @@ def dineof(
             break
     t_profiling['final_pass'] = time.perf_counter() - t0_step
 
-    # Compute the final normalized spatial EOFs and singular values.
     t0_step = time.perf_counter()
     u, s, v = _ssvd_spectral(Xa, n_opt, arr_time, alpha, numit, u, s, v, compute_u=True,
                          idx_sub=idx_sub_global, scale=subsample_scale, solver=active_solver, seed=seed, shrink=shrink)
@@ -1345,7 +1398,6 @@ def dineof(
             np.matmul(u_scaled[sl], v_T, out=Xa[sl])
     t_profiling['ortho_u'] = time.perf_counter() - t0_step
 
-    # Measure retained spectral energy in float64 for numerical robustness.
     t0_step = time.perf_counter()
     total_field_energy = float(sum(np.sum(Xa[i:min(i + chunk_size, M)] ** 2, dtype=np.float64) for i in range(0, M, chunk_size)))
     recon_energy = float(np.sum(s[:n_opt] ** 2))
@@ -1381,7 +1433,6 @@ def dineof(
         cv_truth_phys = np.exp(cv_truth_phys)
         cv_pred_phys = np.exp(cv_pred_phys)
 
-    # Reconstruct domain-wide matrices matching original inputs
     out_disk_path = None
 
     if np.any(nan_rows):

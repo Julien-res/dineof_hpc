@@ -1,8 +1,21 @@
-# DINEOF-HPC parameters read by the example scripts (example.py, example_CALC.py,
-# Example_CALC_area.py) through dineof_hpc.config.load_dine_opts().
+# DINEOF-HPC parameters read by example.py through dineof_hpc.config.load_dine_opts().
 # Each table is a profile; every key is passed to dineof() via `dineof_kwargs`.
 # A key that is absent takes the default of dineof() (see README, "Parameters").
 # Use another file with the DINEOF_CONFIG environment variable.
+#
+# Not set here:
+#   apply_log, use_climatology, threshold, vmax, corr_length_km
+#       depend on the dataset: they are arguments of run_reconstruction_pipeline()
+#       (the JOBS list of the scripts). apply_log and use_climatology given here
+#       would raise a TypeError.
+#   min_valid_ratio, apply_qmap, qmap_nb_quantiles
+#       arguments of the pipeline only: also a TypeError here.
+#   solver, use_disk, apply_local_refinement, local_refinement_mode,
+#   local_refinement_sigma, local_refinement_sigma_t
+#       arguments of the pipeline too, but a key added here takes precedence over
+#       the script, so add one only to force it.
+#   n_threads
+#       absent = automatic thread count (TOML has no null).
 
 [conservative]
 # nev: ceiling of the EOF rank search (must be < number of dates).
@@ -12,13 +25,20 @@
 # The cross-validation then picks the optimum k <= nev. If the result `n_opt` equals
 # nev, the ceiling cut the search: increase nev.
 # nev = 30
-toliter = 0.003            # Relative convergence tolerance.
+toliter = 0.001            # Relative convergence tolerance.
 nitemax = 300              # Maximum iterations per EOF mode.
 alpha = 0.01               # Temporal diffusion strength (days^2); 0 disables the filter.
+numit = 3                  # Number of temporal diffusion passes (used when alpha > 0).
+cv_ratio = 0.02            # Fraction of valid observations withheld for cross-validation.
 cv_max_points = 500000     # Maximum number of validation points.
+# cv_cloud_masks = true    # CV points from real cloud masks, as dineof_cvp.m of DINEOF (default false = isolated points).
+# cv_cloud_nclean = 20     # With cv_cloud_masks: number of cleanest dates covered (absent = derived from cv_ratio).
 cv_patience = 3            # Modes allowed after the CV minimum.
+min_improvement = 0.0      # Minimum relative CV gain to try another mode (0 disables).
+exclude_cv_in_final = true # Leave the CV points out of the final pass, as DINEOF (GHER).
 keep_observations = true   # Preserve genuine observations exactly.
 subsample_ratio = 0.1      # Fraction of pixels used for covariance estimation (1.0 = exact).
+subsample_min = 5000000    # No subsampling at or below this number of pixels.
 seed = 42                  # Reproducible sampling.
 verbose = true
 debug = true
@@ -28,10 +48,15 @@ nev = 15                   # Fixed ceiling, no automatic rank estimation.
 toliter = 0.01
 nitemax = 50
 alpha = 0.01
+numit = 3
+cv_ratio = 0.02
 cv_max_points = 50000
 cv_patience = 1
+min_improvement = 0.0
+exclude_cv_in_final = true
 keep_observations = true
 subsample_ratio = 0.1
+subsample_min = 5000000
 seed = 42
 verbose = true
 debug = false

@@ -65,7 +65,6 @@ def _interp_extrap(
     n_q = len(xp)
     k = max(1, int(n_q * tail_fraction))
 
-    # Estimate a bounded slope from the lowest calibration points.
     dx_left = xp[k] - xp[0]
     slope_left = (fp[k] - fp[0]) / dx_left if dx_left > 1e-6 else 1.0
     slope_left = max(0.0, min(slope_left, 1.5))
@@ -110,15 +109,12 @@ def _read_and_extract_batch(
         block = var[t_start:t_end, y_min:y_max, x_min:x_max]
 
     cur_time = block.shape[0]
-    # Flatten spatial axes to accelerate 1D linear coordinate indexing
     block_2d = block.reshape(cur_time, -1)
     extracted = block_2d[:, water_flat_crop]
 
-    # Handle NetCDF fill value replacement
     if fill_value is not None and not np.isnan(fill_value):
         extracted[extracted == fill_value] = np.nan
 
-    # Apply physical lower bound threshold
     if threshold is not None:
         extracted[extracted <= threshold] = np.nan
 
@@ -179,7 +175,6 @@ def load_netcdf_masked(
     coords_meta : dict
         Extracted coordinates metadata cropped to bounding box.
     """
-    # 1. Ingest mask data and spatial coordinates
     with nc.Dataset(mask_file, 'r') as m_ds:
         mask_raw = m_ds.variables['mask'][:]
         if np.ma.isMaskedArray(mask_raw):
@@ -189,7 +184,6 @@ def load_netcdf_masked(
         mask_lat = _extract_coord_1d(m_ds, ['lat', 'latitude', 'y', 'Y'])
         mask_lon = _extract_coord_1d(m_ds, ['lon', 'longitude', 'x', 'X'])
 
-    # 2. Extract reference coordinate metadata from input file
     with xr.open_dataset(file_path) as ds_meta:
         full_lat = ds_meta.lat.values
         full_lon = ds_meta.lon.values
@@ -208,9 +202,7 @@ def load_netcdf_masked(
             if time_chunk > 0:
                 batch_size = max(batch_size, time_chunk * max(1, batch_size // time_chunk))
 
-    # 3. Align mask spatially with the input dataset
     if mask_raw.shape == var_shape[1:]:
-        # Case A: Mask is defined on the master grid
         water_y, water_x = np.where(mask_raw)
         n_water = len(water_y)
         if n_water == 0:
@@ -221,7 +213,6 @@ def load_netcdf_masked(
         mask_2d = mask_raw[y_min:y_max, x_min:x_max]
         water_flat_crop = (water_y - y_min) * (x_max - x_min) + (water_x - x_min)
     else:
-        # Case B: Mask is already a sub-regional crop (e.g., Tonle Sap 7540x6114)
         if mask_lat is None or mask_lon is None:
             raise ValueError(
                 f"Shape mismatch: mask {mask_raw.shape} vs input {var_shape[1:]}, "
@@ -231,7 +222,6 @@ def load_netcdf_masked(
         ref_lat = full_lat[:, 0] if full_lat.ndim == 2 else full_lat
         ref_lon = full_lon[0, :] if full_lon.ndim == 2 else full_lon
 
-        # Locate latitude boundaries
         idx_y0 = int(np.argmin(np.abs(ref_lat - mask_lat[0])))
         idx_y1 = int(np.argmin(np.abs(ref_lat - mask_lat[-1])))
         if idx_y0 > idx_y1:
@@ -240,7 +230,6 @@ def load_netcdf_masked(
         else:
             y_min = idx_y0
 
-        # Locate longitude boundaries
         idx_x0 = int(np.argmin(np.abs(ref_lon - mask_lon[0])))
         idx_x1 = int(np.argmin(np.abs(ref_lon - mask_lon[-1])))
         if idx_x0 > idx_x1:
@@ -273,7 +262,6 @@ def load_netcdf_masked(
         'units': units_val
     }
 
-    # 4. Allocate shared temporary memory map
     scratch_dir = os.environ.get('JOBLIB_TEMP_FOLDER') or ('/dev/shm' if os.path.isdir('/dev/shm') else tempfile.gettempdir())
     mmap_path = os.path.join(scratch_dir, f"load_X_{os.getpid()}_{int(time.time() * 1000)}.dat")
     X_mmap = np.memmap(mmap_path, dtype=np.float32, mode='w+', shape=(n_water, n_time))
@@ -283,7 +271,6 @@ def load_netcdf_masked(
         for t in range(0, n_time, batch_size)
     ]
 
-    # 5. Parallel extraction across batches
     Parallel(n_jobs=n_workers, backend='loky')(
         delayed(_read_and_extract_batch)(
             file_path=file_path,
@@ -371,7 +358,6 @@ def arbitrate_local_residual_refinement(
     if candidate_sigmas is None:
         candidate_sigmas = [1.5, 2.5, 3.5, 5.0, 7.0]
 
-    # Clean finite held-out evaluation pairs
     if is_log_scale:
         valid_cv = np.isfinite(truth_cv) & np.isfinite(pred_cv) & (truth_cv > 0) & (pred_cv > 0)
         target_truth = np.log(truth_cv[valid_cv])
@@ -392,7 +378,6 @@ def arbitrate_local_residual_refinement(
     n_lat, n_lon = mask_2d.shape
     water_y, water_x = np.where(mask_2d)
 
-    # Precompute per-date residual grids with held-out CV points masked out
     date_data = {}
     for t in unique_dates:
         raw_t = X_raw_obs[:, t].copy()
@@ -472,7 +457,6 @@ def arbitrate_local_residual_refinement(
             print(f"      Candidate sigma = {sigma:4.1f} px | Reachable CV points: {n_supported} (< 20, skipped)")
             continue
 
-        # Evaluate strictly on points within reach of the Barnes filter
         rmse_base_sub = float(np.sqrt(mean_squared_error(target_truth[has_support], target_raw[has_support])))
         rmse_cand_sub = float(np.sqrt(mean_squared_error(target_truth[has_support], pred_cand[has_support])))
         gain_pct = ((rmse_base_sub - rmse_cand_sub) / rmse_base_sub) * 100.0
@@ -1156,7 +1140,6 @@ def stream_reconstruction_and_oi_netcdf(
         var_lat[:] = coords_meta['lat']
         var_lon[:] = coords_meta['lon']
 
-        # Precompute background covariance diagonal on the cropped points
         lambda_k = (s_k ** 2) / float(n_time)
         b_diag_global = np.sum((U_k * lambda_k) * U_k, axis=1).astype(np.float32)
 
@@ -1411,7 +1394,7 @@ def run_reconstruction_pipeline(
     apply_qmap: bool = False,
     qmap_nb_quantiles: int = 100,
     apply_local_refinement: bool = False,
-    local_refinement_sigma: float | None = None,
+    local_refinement_sigma: float | list | None = None,
     local_refinement_mode: str = 'spatial',
     local_refinement_sigma_t: float | list | None = None,
     use_disk: bool = False,
@@ -1454,8 +1437,8 @@ def run_reconstruction_pipeline(
         Number of points used to represent the quantile transfer curve.
     apply_local_refinement : bool, default=False
         Whether to refine unobserved pixels with local residual objective analysis.
-    local_refinement_sigma : float or None, default=None
-        Standard deviation in pixels of the Gaussian kernel for residual refinement.
+    local_refinement_sigma : float, list of float or None, default=None
+        Standard deviation(s) in pixels of the Gaussian kernel for residual refinement.
         If None, tests a candidate grid [1.5, 2.5, 3.5, 5.0, 7.0] and auto-selects
         (``[1.5, 3.5, 7, 10, 15]`` in ``'spacetime'`` mode).
     local_refinement_mode : {'spatial', 'spacetime'}, default='spatial'
@@ -1560,7 +1543,7 @@ def run_reconstruction_pipeline(
             else:
                 print("   [Post-Process] Space-time refinement deactivated by CV arbitration gate.")
         else:
-            sigmas_to_test = [refine_sigma] if (refine_sigma is not None) else [1.5, 2.5, 3.5, 5.0, 7.0]
+            sigmas_to_test = None if refine_sigma is None else ([refine_sigma] if np.isscalar(refine_sigma) else list(refine_sigma))
             validated, opt_sigma, pred_cv_refined = arbitrate_local_residual_refinement(
                 X_rec=X_final,
                 X_raw_obs=X_raw_observations,
@@ -1583,7 +1566,6 @@ def run_reconstruction_pipeline(
             else:
                 print("   [Post-Process] Local residual refinement deactivated by CV arbitration gate.")
 
-    # Strictly enforce user observation preference on the final reconstructed matrix
     if user_keep_obs:
         print("   [Post-Process] Restoring genuine raw satellite observations to valid pixels...")
         valid_obs_mask = np.isfinite(X_raw_observations)
